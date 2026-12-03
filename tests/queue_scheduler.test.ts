@@ -25,13 +25,14 @@ describe('batch queue scheduler', () => {
     ...overrides,
   });
   function database() {
+    const listQueues = jest.fn(async (_app?: string, names?: string[]) =>
+      records.filter((r) => !names || names.includes(r.name)).map((r) => ({ ...r })),
+    );
     return {
       appName: 'app',
       queueControlListeners: new Set<(name?: string) => void>(),
       queueBudgetListeners: new Set<(name: string) => void>(),
-      listQueues: jest.fn(async (_app?: string, names?: string[]) =>
-        records.filter((r) => !names || names.includes(r.name)).map((r) => ({ ...r })),
-      ),
+      listQueues,
       transitionDelayedWorkflows: jest.fn(async () => undefined),
       findQueuesWithEnqueuedWorkflows: jest.fn(
         async (_requests: QueueReadinessRequest[], _version: string): Promise<QueueReadinessRequest[]> => [],
@@ -123,12 +124,13 @@ describe('batch queue scheduler', () => {
     expect(db.findQueuesWithEnqueuedWorkflows.mock.calls[1][0].map((r) => r.name)).toEqual(['b']);
   });
 
-  test('SC-qp02: paused queues have no readiness timers while maintenance continues', async () => {
+  test('SC-qp02: paused queues have no readiness timers or metadata polling while maintenance continues', async () => {
     records = Array.from({ length: 1000 }, (_, i) => record(`paused-${i}`, { paused: true }));
     await start();
     await advance(5000);
     expect(db.findQueuesWithEnqueuedWorkflows).not.toHaveBeenCalled();
-    expect(db.listQueues).toHaveBeenCalledTimes(6);
+    // Metadata is read at start only; nothing re-reads it without a signal.
+    expect(db.listQueues).toHaveBeenCalledTimes(1);
     expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(6);
   });
 
@@ -150,14 +152,14 @@ describe('batch queue scheduler', () => {
     );
   });
 
-  test.each(['notification', 'reconcile'])('SC-qp03/09: wakes a long-interval queue via %s', async (mode) => {
+  test.each(['notification', 'unnamed signal'])('SC-qp03/09: wakes a long-interval queue via %s', async (mode) => {
     records[0] = record('a', { paused: true, pollingIntervalSec: 120 });
     await start();
     records[0].paused = false;
-    if (mode === 'notification') hint('a');
-    await advance(mode === 'notification' ? 50 : 1050);
+    hint(mode === 'notification' ? 'a' : undefined);
+    await advance(50);
     expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(1);
-    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(mode === 'notification' ? 1 : 2);
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(1);
   });
 
   test.each(['hint', 'fallback', 'config'])('SC-qp08: waits without SQL and resumes budget on %s', async (mode) => {
@@ -313,8 +315,7 @@ describe('batch queue scheduler', () => {
       await start(2, 2);
       db.listQueues.mockRejectedValue(new Error('metadata offline'));
       records[0].paused = false;
-      if (mode === 'partial') hint('a');
-      else await advance(1000);
+      hint(mode === 'partial' ? 'a' : undefined);
       await advance();
       for (const delay of [100, 200, 400, 800, 1000]) {
         const count = db.listQueues.mock.calls.length;
@@ -334,13 +335,14 @@ describe('batch queue scheduler', () => {
     },
   );
 
-  test('SC-qp09: partial removal does not remove other queues and full reconcile cannot starve', async () => {
+  test('SC-qp09: partial removal does not remove other queues and a full read cannot starve', async () => {
     records = [record('a', { paused: true }), record('b', { paused: true })];
     await start();
     records = [record('b', { paused: true })];
     hint('a');
     await advance();
     records = [record('b', { paused: false }), record('new')];
+    hint();
     for (let i = 0; i < 10; i++) {
       hint('b');
       await advance(100);
@@ -544,7 +546,7 @@ describe('batch queue scheduler', () => {
   });
 
   test.each(['absent', 'old'])(
-    'SC-qp09: a slow partial %s snapshot is applied before the due full reconcile',
+    'SC-qp09: a slow partial %s snapshot is applied before the requested full read',
     async (snapshot) => {
       records[0].paused = true;
       await start();
@@ -553,6 +555,7 @@ describe('batch queue scheduler', () => {
       hint('a');
       await advance();
       records[0] = record('a', { queueId: 'replacement' });
+      hint();
       await advance(1000);
       expect(db.listQueues).toHaveBeenCalledTimes(2);
       partial.resolve(snapshot === 'absent' ? [] : [record('a', { paused: true })]);

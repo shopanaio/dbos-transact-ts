@@ -677,9 +677,9 @@ class WFQueueRunner {
     let metadata: Promise<void> | undefined;
     let transition: Promise<void> | undefined;
     let dirty = new Set<string>();
+    // Metadata is read in full at start and after a signal that names no queue; there is no periodic reconcile.
     let fullPending = true;
     let forceAllPending = false;
-    let reconcileAt = 0;
     let metadataRetryAt = 0;
     let metadataBackoff = 0;
     let probeRetryAt = 0;
@@ -741,8 +741,8 @@ class WFQueueRunner {
     try {
       while (this.isRunning) {
         const now = Date.now();
-        if (!metadata && now >= metadataRetryAt && (fullPending || now >= reconcileAt || dirty.size > 0)) {
-          const full = fullPending || now >= reconcileAt;
+        if (!metadata && now >= metadataRetryAt && (fullPending || dirty.size > 0)) {
+          const full = fullPending;
           const names = full ? undefined : [...dirty];
           const forceNames = dirty;
           const forceAll = forceAllPending;
@@ -752,12 +752,14 @@ class WFQueueRunner {
           fullPending = false;
           metadata = (async () => {
             try {
-              const records = await db.listQueues(db.appName, names);
+              // A full read selects only what this executor would keep, so the filter is not paid for in rows.
+              const listened = this.listenQueueNames ? [...this.listenQueueNames, ...this.pollerQueueNames] : undefined;
+              const records = await db.listQueues(db.appName, names ?? listened);
               if (!this.isRunning || signal.aborted) return;
               this.applyMetadata(records, names);
-              for (const record of records) {
-                const state = this.states.get(record.name);
-                if (!state || state.queue.paused || (!forceAll && !forceNames.has(record.name))) continue;
+              for (const state of this.states.values()) {
+                if (!state.queue.databaseBacked || state.queue.paused) continue;
+                if (!forceAll && !forceNames.has(state.queue.name)) continue;
                 state.generation = ++this.generation;
                 state.phase = 'idle';
                 state.currentPollingMs = state.queue.minPollingIntervalMs ?? WFQueueRunner.defaultMinPollingIntervalMs;
@@ -767,7 +769,6 @@ class WFQueueRunner {
               }
               metadataBackoff = 0;
               metadataRetryAt = 0;
-              if (full) reconcileAt = Date.now() + 1000;
             } catch (error) {
               if (full) fullPending = true;
               if (forceAll) hint();
@@ -858,7 +859,7 @@ class WFQueueRunner {
         }
         if (!this.isRunning) break;
         let next = Infinity;
-        if (!metadata) next = Math.min(next, Math.max(metadataRetryAt, fullPending || dirty.size ? now : reconcileAt));
+        if (!metadata && (fullPending || dirty.size)) next = Math.min(next, Math.max(metadataRetryAt, now));
         if (!transition) next = Math.min(next, transitionAt);
         for (const state of this.states.values()) {
           if (state.queue.paused || reservations.has(state.queue.name)) continue;

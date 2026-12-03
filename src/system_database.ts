@@ -129,7 +129,9 @@ export interface WorkflowScheduleInternal {
   workflowClassName: string;
   schedule: string;
   status: string;
-  context: string; // JSON-serialized
+  context: string; // JSON-serialized; empty when listed without context
+  /** md5 of the stored context, set only when listed without it: detects a change without the payload. */
+  contextDigest?: string;
   lastFiredAt: string | null;
   automaticBackfill: boolean;
   cronTimezone: string | null;
@@ -366,6 +368,25 @@ export interface WorkflowStatusInternal {
   // Owning application; undefined writes an unclaimed row.
   applicationName?: string;
 }
+
+/** The part of a claimed workflow's row that dispatch reads to start it. */
+export type DequeuedWorkflowStatus = Pick<
+  WorkflowStatusInternal,
+  | 'workflowUUID'
+  | 'status'
+  | 'workflowName'
+  | 'workflowClassName'
+  | 'workflowConfigName'
+  | 'queueName'
+  | 'queuePartitionKey'
+  | 'authenticatedUser'
+  | 'authenticatedRoles'
+  | 'assumedRole'
+  | 'recoveryAttempts'
+  | 'deadlineEpochMS'
+  | 'serialization'
+  | 'input'
+>;
 
 export interface EnqueueOptions {
   // Unique ID for deduplication on a queue, shared across all of its partitions
@@ -635,10 +656,11 @@ function mapVersionInfo(row: application_versions): VersionInfo {
   };
 }
 
-const SCHEDULE_COLUMNS =
-  'schedule_id, schedule_name, workflow_name, workflow_class_name, schedule, status, context, last_fired_at, automatic_backfill, cron_timezone, queue_name, application_name';
+const SCHEDULE_COLUMNS_WITHOUT_CONTEXT =
+  'schedule_id, schedule_name, workflow_name, workflow_class_name, schedule, status, last_fired_at, automatic_backfill, cron_timezone, queue_name, application_name';
+const SCHEDULE_COLUMNS = `${SCHEDULE_COLUMNS_WITHOUT_CONTEXT}, context`;
 
-function mapWorkflowSchedule(row: workflow_schedules): WorkflowScheduleInternal {
+function mapWorkflowSchedule(row: workflow_schedules & { context_digest?: string }): WorkflowScheduleInternal {
   return {
     scheduleId: row.schedule_id,
     scheduleName: row.schedule_name,
@@ -646,7 +668,8 @@ function mapWorkflowSchedule(row: workflow_schedules): WorkflowScheduleInternal 
     workflowClassName: row.workflow_class_name,
     schedule: row.schedule,
     status: row.status,
-    context: row.context,
+    context: row.context ?? '',
+    ...(row.context_digest !== undefined ? { contextDigest: row.context_digest } : {}),
     lastFiredAt: row.last_fired_at ?? null,
     automaticBackfill: !!row.automatic_backfill,
     cronTimezone: row.cron_timezone ?? null,
@@ -1552,7 +1575,7 @@ export class SystemDatabase {
   }
 
   @dbRetry()
-  async recordWorkflowError(workflowID: string, status: WorkflowStatusInternal): Promise<boolean> {
+  async recordWorkflowError(workflowID: string, status: Pick<WorkflowStatusInternal, 'error'>): Promise<boolean> {
     const client = await this.#connect();
     try {
       return await this.#recordWorkflowOutcome(client, workflowID, StatusString.ERROR, { error: status.error });
@@ -1682,18 +1705,44 @@ export class SystemDatabase {
     }
   }
 
-  /** Max IDs per {@link getWorkflowStatuses} fetch: listWorkflows binds one parameter per ID. */
+  /** Max IDs per {@link getWorkflowStatuses} fetch. */
   statusFetchChunkSize: number = 500;
 
   // Retried per chunk so a reconnect refetches one chunk, not every chunk before it.
   @dbRetry()
-  private async fetchWorkflowStatusChunk(workflowIDs: string[]): Promise<WorkflowStatusInternal[]> {
-    return await this.listWorkflows({ workflowIDs, loadInput: true, loadOutput: false });
+  private async fetchWorkflowStatusChunk(workflowIDs: string[]): Promise<DequeuedWorkflowStatus[]> {
+    // Only what dispatch reads, unordered: the caller keys the result by ID.
+    const { rows } = await this.pool.query<workflow_status>(
+      `SELECT ws.workflow_uuid, ws.status, ws.name, ws.class_name, ws.config_name, ws.queue_name,
+              ws.queue_partition_key, ws.authenticated_user, ws.authenticated_roles, ws.assumed_role,
+              ws.recovery_attempts, ws.workflow_deadline_epoch_ms, ws.serialization,
+              COALESCE(wi.inputs, ws.inputs) AS inputs
+         FROM "${this.schemaName}".workflow_status ws
+         LEFT JOIN "${this.schemaName}".workflow_input wi ON wi.workflow_uuid = ws.workflow_uuid
+        WHERE ws.workflow_uuid = ANY($1::text[])`,
+      [workflowIDs],
+    );
+    return rows.map((row) => ({
+      workflowUUID: row.workflow_uuid,
+      status: row.status,
+      workflowName: row.name,
+      workflowClassName: row.class_name ?? '',
+      workflowConfigName: row.config_name ?? '',
+      queueName: row.queue_name ?? undefined,
+      queuePartitionKey: row.queue_partition_key ?? undefined,
+      authenticatedUser: row.authenticated_user,
+      authenticatedRoles: JSON.parse(row.authenticated_roles) as string[],
+      assumedRole: row.assumed_role,
+      recoveryAttempts: Number(row.recovery_attempts),
+      deadlineEpochMS: row.workflow_deadline_epoch_ms ? Number(row.workflow_deadline_epoch_ms) : undefined,
+      serialization: row.serialization,
+      input: row.inputs ? row.inputs : null,
+    }));
   }
 
-  /** Fetch many statuses in as few round trips as possible. IDs with no row are omitted. */
-  async getWorkflowStatuses(workflowIDs: string[]): Promise<Map<string, WorkflowStatusInternal>> {
-    const statuses = new Map<string, WorkflowStatusInternal>();
+  /** Fetch what dispatch needs of many claimed workflows in as few round trips as possible. IDs with no row are omitted. */
+  async getWorkflowStatuses(workflowIDs: string[]): Promise<Map<string, DequeuedWorkflowStatus>> {
+    const statuses = new Map<string, DequeuedWorkflowStatus>();
     for (let start = 0; start < workflowIDs.length; start += this.statusFetchChunkSize) {
       for (const status of await this.fetchWorkflowStatusChunk(
         workflowIDs.slice(start, start + this.statusFetchChunkSize),
@@ -3093,7 +3142,7 @@ export class SystemDatabase {
         const initRecvRows = (
           await this.#pollWithLimiter(() =>
             this.pool.query<notifications>(
-              `SELECT topic FROM "${this.schemaName}".notifications WHERE destination_uuid=$1 AND topic=$2 AND consumed = false;`,
+              `SELECT 1 FROM "${this.schemaName}".notifications WHERE destination_uuid=$1 AND topic=$2 AND consumed = false LIMIT 1;`,
               [workflowID, topic],
             ),
           )
@@ -3289,7 +3338,7 @@ export class SystemDatabase {
         const initRecvRows = (
           await this.#pollWithLimiter(() =>
             this.pool.query<workflow_events>(
-              `SELECT key, value, serialization
+              `SELECT value, serialization
              FROM "${this.schemaName}".workflow_events
              WHERE workflow_uuid=$1 AND key=$2;`,
               [workflowID, key],
@@ -4929,6 +4978,10 @@ export class SystemDatabase {
       workflowName?: string | string[];
       scheduleNamePrefix?: string | string[];
       applicationName?: string | string[];
+      /** Keep only schedules whose serialized context contains this text. */
+      contextContains?: string;
+      /** False returns `contextDigest` in place of the context payload. Default true. */
+      loadContext?: boolean;
     },
     client?: PoolClient,
   ): Promise<WorkflowScheduleInternal[]> {
@@ -4963,19 +5016,27 @@ export class SystemDatabase {
       });
       conditions.push(`(${likeClauses.join(' OR ')})`);
     }
+    if (filters?.contextContains) {
+      params.push(filters.contextContains);
+      conditions.push(`strpos(context, $${paramIdx++}) > 0`);
+    }
     // Unset scopes to this application, as on every other observability query.
     conditions.push(this.#observabilityFilter('application_name', filters?.applicationName, params));
     paramIdx = params.length + 1;
 
     const where = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
+    const columns =
+      filters?.loadContext === false
+        ? `${SCHEDULE_COLUMNS_WITHOUT_CONTEXT}, md5(context) AS context_digest`
+        : SCHEDULE_COLUMNS;
     const result = await q.query(
-      `SELECT ${SCHEDULE_COLUMNS}
+      `SELECT ${columns}
        FROM "${this.schemaName}".workflow_schedules${where}
        ORDER BY schedule_name`,
       params,
     );
 
-    return result.rows.map((row: workflow_schedules) => mapWorkflowSchedule(row));
+    return result.rows.map((row: workflow_schedules & { context_digest?: string }) => mapWorkflowSchedule(row));
   }
 
   async getSchedule(name: string, client?: PoolClient): Promise<WorkflowScheduleInternal | null> {
@@ -5335,21 +5396,20 @@ export class SystemDatabase {
     const params: unknown[] = [
       requests.map((r) => r.name),
       requests.map((r) => r.queueId),
-      requests.map((r) => r.generation),
       requests.map((r) => r.internal),
       appVersion,
     ];
     const versions = this.#appNameFilter('application_name', this.appName, params);
     const workflows = this.#appNameFilter('w.application_name', this.appName, params);
     const queuesScope = this.#appNameFilter('q.application_name', this.appName, params);
-    const { rows } = await this.pool.query<QueueReadinessRequest>(
+    const { rows } = await this.pool.query<{ name: string }>(
       `
       WITH latest AS MATERIALIZED (
         SELECT version_name FROM "${this.schemaName}".application_versions
         WHERE ${versions} ORDER BY version_timestamp DESC LIMIT 1
       )
-      SELECT r.name, r.queue_id AS "queueId", r.generation, r.internal
-      FROM unnest($1::text[], $2::text[], $3::integer[], $4::boolean[]) AS r(name, queue_id, generation, internal)
+      SELECT r.name
+      FROM unnest($1::text[], $2::text[], $3::boolean[]) AS r(name, queue_id, internal)
       WHERE (r.internal OR EXISTS (
         SELECT 1 FROM "${this.schemaName}".queues q
         WHERE q.name = r.name AND q.queue_id::text = r.queue_id AND NOT q.paused AND ${queuesScope}
@@ -5358,13 +5418,15 @@ export class SystemDatabase {
         -- Keep the batch bound explicit: sparse owners otherwise trigger scans of workflow history.
         WHERE w.queue_name = r.name AND w.queue_name = ANY($1::text[])
           AND w.status = 'ENQUEUED' AND ${workflows}
-          AND (w.application_version = $5 OR (w.application_version IS NULL
-            AND ((SELECT version_name FROM latest) IS NULL OR (SELECT version_name FROM latest) = $5)))
+          AND (w.application_version = $4 OR (w.application_version IS NULL
+            AND ((SELECT version_name FROM latest) IS NULL OR (SELECT version_name FROM latest) = $4)))
         LIMIT 1
       )`,
       params,
     );
-    return rows;
+    // The statement only says which names are ready; the requests themselves never left this process.
+    const ready = new Set(rows.map((row) => row.name));
+    return requests.filter((request) => ready.has(request.name));
   }
 
   async getQueue(name: string): Promise<QueueRecord | null> {
@@ -5394,8 +5456,23 @@ export class SystemDatabase {
     return rows.map(queueRecordFromRow);
   }
 
+  /**
+   * Tell every executor that a queue's row changed. Executors read queue metadata only at start
+   * and on this signal, so every write to `queues` must send it; inside a transaction it is
+   * delivered at commit.
+   */
+  async #notifyQueueChanged(client: PoolClient | Pool, name: string): Promise<void> {
+    if (!this.queueControlNotificationsEnabled || (await this.#cockroach())) return;
+    let payload = JSON.stringify({ schema: this.schemaName, name });
+    // An unnamed hint asks for a full read.
+    if (Buffer.byteLength(payload) > 7000) payload = JSON.stringify({ schema: this.schemaName });
+    await client.query('SELECT pg_notify($1, $2)', ['dbos_queue_control_channel', payload]);
+  }
+
   async deleteQueue(name: string): Promise<void> {
     await this.pool.query(`DELETE FROM "${this.schemaName}".queues WHERE name = $1`, [name]);
+    await this.#notifyQueueChanged(this.pool, name);
+    for (const listener of this.queueControlListeners) listener(name);
   }
 
   async updateQueue(name: string, fields: QueueRecordUpdate): Promise<void> {
@@ -5415,6 +5492,8 @@ export class SystemDatabase {
       `UPDATE "${this.schemaName}".queues SET ${setClauses.join(', ')} WHERE name = $${idx}`,
       params,
     );
+    await this.#notifyQueueChanged(this.pool, name);
+    for (const listener of this.queueControlListeners) listener(name);
   }
 
   /** Returns true iff this call inserted a new row (i.e. the queue did not
@@ -5476,7 +5555,9 @@ export class SystemDatabase {
       );
       // Read back, since the guard above is silent about why it declined to claim.
       await this.#resolveRowOwner(client, 'queues', 'name', record.name, owner, 'Queue');
+      await this.#notifyQueueChanged(client, record.name);
       await client.query('COMMIT');
+      for (const listener of this.queueControlListeners) listener(record.name);
       return existed.rowCount === 0;
     } catch (e) {
       await client.query('ROLLBACK');
@@ -6173,6 +6254,8 @@ export class SystemDatabase {
         });
         this.#notificationsSetupClient = null;
         this.notificationsClient = client;
+        // Signals sent while no connection was listening are gone: have queue runners re-read everything.
+        for (const listener of this.queueControlListeners) listener();
       } catch (error) {
         if (acquired) {
           this.#retireNotificationsClient(acquired);

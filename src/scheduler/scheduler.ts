@@ -74,7 +74,8 @@ function scheduleSignature(sched: WorkflowScheduleInternal): string {
     sched.workflowName,
     sched.workflowClassName,
     sched.schedule,
-    sched.context,
+    // The poll lists a digest in place of the payload; either one identifies the context.
+    sched.contextDigest ?? sched.context,
     sched.cronTimezone ?? null,
     sched.queueName ?? null,
   ]);
@@ -129,8 +130,10 @@ export class DynamicSchedulerLoop implements DBOSLifecycleCallback {
       let schedules: WorkflowScheduleInternal[];
       try {
         const executor = DBOSExecutor.globalInstance!;
+        // Without contexts: a loop reads its own once, when it starts.
         schedules = await executor.systemDatabase.listSchedules({
           applicationName: executor.systemDatabase.appName,
+          loadContext: false,
         });
       } catch (e) {
         DBOS.logger.warn(`Dynamic scheduler: error listing schedules: ${(e as Error).message}`);
@@ -190,14 +193,27 @@ export class DynamicSchedulerLoop implements DBOSLifecycleCallback {
             }
 
             // Active and no running loop — start one
-            const controller = new AbortController();
             const executor = DBOSExecutor.globalInstance!;
+            let context: string;
+            try {
+              const stored = await executor.systemDatabase.getSchedule(sched.scheduleName);
+              // Deleted since the listing: the next poll drops it.
+              if (!stored) continue;
+              context = stored.context;
+            } catch (e) {
+              // No loop is registered, so the next poll retries.
+              DBOS.logger.warn(
+                `Dynamic scheduler: error loading schedule "${sched.scheduleName}": ${(e as Error).message}`,
+              );
+              continue;
+            }
+            const controller = new AbortController();
             const promise = DynamicSchedulerLoop.#scheduleLoop(
               sched.scheduleName,
               sched.workflowName,
               sched.workflowClassName,
               sched.schedule,
-              sched.context,
+              context,
               executor.serializer,
               controller.signal,
               sched.cronTimezone ?? undefined,

@@ -539,6 +539,8 @@ export interface ListSchedulesBody {
   workflow_name?: string | string[];
   schedule_name_prefix?: string | string[];
   application_name?: string | string[];
+  /** Keep only schedules whose serialized context contains this text. */
+  context_contains?: string;
   load_context?: boolean;
 }
 

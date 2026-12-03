@@ -31,7 +31,12 @@ import { TelemetryCollector } from './telemetry/collector';
 import { getActiveSpan, runWithTrace, SpanStatusCode, Tracer } from './telemetry/traces';
 import { DBOSContextualLogger, DLogger, GlobalLogger } from './telemetry/logs';
 import { TelemetryExporter } from './telemetry/exporters';
-import { SystemDatabase, type WorkflowStatusInternal, type SystemDatabaseStoredResult } from './system_database';
+import {
+  SystemDatabase,
+  type DequeuedWorkflowStatus,
+  type WorkflowStatusInternal,
+  type SystemDatabaseStoredResult,
+} from './system_database';
 import { randomUUID } from 'node:crypto';
 import {
   getConfiguredInstance,
@@ -251,7 +256,7 @@ export type DBOSConfigInternal = {
 
 export interface InternalWorkflowParams extends WorkflowParams {
   /** Set only by queue dispatch: the claimed row this run was started from. */
-  readonly dequeuedStatus?: WorkflowStatusInternal;
+  readonly dequeuedStatus?: DequeuedWorkflowStatus;
 }
 
 /** Options for assembling an ENQUEUED workflow row without persisting it. */
@@ -394,7 +399,7 @@ export class DBOSExecutor {
     }
   }
 
-  #getFunctionInfoFromWFStatus(wf: WorkflowStatusInternal) {
+  #getFunctionInfoFromWFStatus(wf: DequeuedWorkflowStatus) {
     const methReg = getFunctionRegistrationByName(wf.workflowClassName, wf.workflowName);
     return { methReg, configuredInst: getConfiguredInstance(wf.workflowClassName, wf.workflowConfigName) };
   }
@@ -1278,7 +1283,7 @@ export class DBOSExecutor {
 
   /** Fetch the claimed workflows' statuses in as few round trips as possible, then dispatch each. */
   async dispatchDequeuedWorkflows(workflowIDs: string[]): Promise<void> {
-    let statuses: Map<string, WorkflowStatusInternal>;
+    let statuses: Map<string, DequeuedWorkflowStatus>;
     try {
       statuses = await this.systemDatabase.getWorkflowStatuses(workflowIDs);
     } catch (e) {
@@ -1306,7 +1311,7 @@ export class DBOSExecutor {
    * (PENDING, executor, deadline, recovery_attempts) and this status was read back from
    * that row, so re-upserting it only rewrites the columns it just read.
    */
-  async executeDequeuedWorkflow(wfStatus: WorkflowStatusInternal): Promise<WorkflowHandle<unknown>> {
+  async executeDequeuedWorkflow(wfStatus: DequeuedWorkflowStatus): Promise<WorkflowHandle<unknown>> {
     const workflowID = wfStatus.workflowUUID;
     if (!wfStatus.input) {
       this.logger.error(`Failed to find inputs for workflowUUID: ${workflowID}`);
@@ -1320,7 +1325,7 @@ export class DBOSExecutor {
       // so it transitions to ERROR instead of being stuck in PENDING.
       this.logger.error(`Failed to deserialize inputs for workflow ${workflowID}: ${(err as Error).message}`);
       const sererr = await serializeResErrorWithSerializer(err as Error, this.serializer, wfStatus.serialization);
-      await this.systemDatabase.recordWorkflowError(workflowID, { ...wfStatus, error: sererr.serializedValue });
+      await this.systemDatabase.recordWorkflowError(workflowID, { error: sererr.serializedValue });
       throw err;
     }
     const recoverCtx = this.#getRecoveryContext(workflowID, wfStatus);
@@ -1364,7 +1369,7 @@ export class DBOSExecutor {
     );
   }
 
-  #getRecoveryContext(_workflowID: string, status: WorkflowStatusInternal): DBOSLocalCtx {
+  #getRecoveryContext(_workflowID: string, status: DequeuedWorkflowStatus): DBOSLocalCtx {
     // Note: this doesn't inherit the original parent context's span.
     const oc: DBOSLocalCtx = {};
     oc.authenticatedUser = status.authenticatedUser;

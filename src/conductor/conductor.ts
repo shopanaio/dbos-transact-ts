@@ -557,6 +557,8 @@ export class Conductor {
                 workflowName: listSchedMsg.body.workflow_name,
                 scheduleNamePrefix: listSchedMsg.body.schedule_name_prefix,
                 applicationName: listSchedMsg.body.application_name,
+                contextContains: listSchedMsg.body.context_contains,
+                loadContext: loadContextList,
               });
               schedOutput = await Promise.all(
                 scheds.map(async (s) => ({
