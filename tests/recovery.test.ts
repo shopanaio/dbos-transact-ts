@@ -148,6 +148,37 @@ describe('recovery-tests', () => {
     expect(result.rows[0].executor_id).toBe(globalParams.executorID);
   });
 
+  test('only-a-won-checkpoint-restamps-executor-id', async () => {
+    const sysdb = DBOSExecutor.globalInstance!.systemDatabase;
+    const workflowID = randomUUID();
+    await systemDBClient.query(
+      `INSERT INTO dbos.workflow_status (workflow_uuid, name, status, executor_id) VALUES ($1, 'restampFixture', $2, $3)`,
+      [workflowID, StatusString.PENDING, 'stale-executor'],
+    );
+    const executorID = async () =>
+      (
+        await systemDBClient.query<{ executor_id: string }>(
+          `SELECT executor_id FROM dbos.workflow_status WHERE workflow_uuid=$1`,
+          [workflowID],
+        )
+      ).rows[0].executor_id;
+
+    // Winning the checkpoint claims the marker in the same statement.
+    await sysdb.recordOperationResult(workflowID, 1, 'stepOne', true, 1000, 2000, { output: '1' });
+    expect(await executorID()).toBe(globalParams.executorID);
+
+    // Losing it (another run already recorded this step) leaves the marker to whoever holds it.
+    await systemDBClient.query(`UPDATE dbos.workflow_status SET executor_id=$1 WHERE workflow_uuid=$2`, [
+      'stale-executor',
+      workflowID,
+    ]);
+    await expect(
+      sysdb.recordOperationResult(workflowID, 1, 'stepOne', true, 1000, 3000, { output: '1' }),
+    ).rejects.toThrow();
+    await sysdb.recordOperationResult(workflowID, 1, 'stepOne', false, 1000, 3000, { output: '1' });
+    expect(await executorID()).toBe('stale-executor');
+  });
+
   test('dead-letter-queue', async () => {
     LocalRecovery.cnt = 0;
 

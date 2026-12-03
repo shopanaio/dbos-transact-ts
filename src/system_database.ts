@@ -103,6 +103,8 @@ export function isLegacyClosedSentinel(serializedValue: string): boolean {
 export const DBOS_NOTIFICATIONS_CHANNEL = 'dbos_notifications_channel';
 export const DBOS_WORKFLOW_EVENTS_CHANNEL = 'dbos_workflow_events_channel';
 export const DBOS_STREAMS_CHANNEL = 'dbos_streams_channel';
+// Queue work committed by any process: a queue that gained ENQUEUED rows, or a new DELAYED deadline. Sent after commit, so a woken runner always sees the rows.
+export const DBOS_QUEUE_WAKE_CHANNEL = 'dbos_queue_wake_channel';
 
 // Interval for coalescing LISTEN/NOTIFY notifications off the write path; caps the rate of notifying commits regardless of write throughput.
 export const DEFAULT_NOTIFICATION_COALESCE_MS = 10;
@@ -197,6 +199,22 @@ export interface QueueReadinessRequest {
   queueId: string;
   generation: number;
   internal: boolean;
+}
+
+/**
+ * Work a queue runner should look at now. `queue` gained ENQUEUED rows; `delayUntilEpochMs` is a DELAYED
+ * deadline that may precede the runner's next transition. A wake carrying neither (or no work at all)
+ * means "everything": signals may have been lost, or a version change altered which rows every queue may
+ * take, so every queue and the delayed transition are due.
+ */
+export interface QueueWork {
+  queue?: string;
+  delayUntilEpochMs?: number;
+}
+
+/** Outcome of a DELAYED->ENQUEUED sweep: the earliest deadline still pending for this application, if any. */
+export interface DelayedTransitionResult {
+  nextDelayUntilEpochMs: number | null;
 }
 
 export interface QueueRecord extends QueueControlState {
@@ -542,6 +560,17 @@ async function releaseSystemDatabaseClient(client: ClientBase, customPool?: Pool
       await (client as Client).end();
     }
   } catch (e) {}
+}
+
+/** The queue work a freshly written status row represents: an ENQUEUED row's queue, or a DELAYED row's deadline. */
+function queueWorkFor(status: WorkflowStatusInternal): QueueWork[] {
+  if (status.status === StatusString.ENQUEUED && status.queueName !== undefined) {
+    return [{ queue: status.queueName }];
+  }
+  if (status.status === StatusString.DELAYED && status.delayUntilEpochMS !== undefined) {
+    return [{ delayUntilEpochMs: status.delayUntilEpochMS }];
+  }
+  return [];
 }
 
 async function isCockroachDB(client: ClientBase): Promise<boolean> {
@@ -968,6 +997,10 @@ export class SystemDatabase {
   dbPollingIntervalStreamMs: number = 1000;
   shouldUseDBNotifications: boolean = true;
   queueControlNotificationsEnabled: boolean = true;
+  // Whether committed queue work is announced on DBOS_QUEUE_WAKE_CHANNEL; a client sends these without listening.
+  queueWakeNotificationsEnabled: boolean = true;
+  // Set once the listener's NOTIFY self-test passed: a transaction-mode pooler accepts LISTEN and silently drops it.
+  #listenVerified: boolean = false;
   readonly notificationsMap: NotificationMap<void> = new NotificationMap();
   readonly workflowEventsMap: NotificationMap<void> = new NotificationMap();
   readonly streamsMap: NotificationMap<void> = new NotificationMap();
@@ -1028,6 +1061,7 @@ export class SystemDatabase {
     this.schemaName = schemaName;
     this.shouldUseDBNotifications = useListenNotify;
     this.queueControlNotificationsEnabled = useListenNotify;
+    this.queueWakeNotificationsEnabled = useListenNotify;
     this.notificationCoalesceMs = notificationCoalesceMs;
     validateObservabilityQueryTimeoutMs(observabilityQueryTimeoutMs);
     // Floor at 1ms: PostgreSQL reads 0 as "no timeout", the loosest cap rather than the tightest.
@@ -1115,9 +1149,11 @@ export class SystemDatabase {
       }
       try {
         // Never inherit default_transaction_isolation: a repeatable-read snapshot would outlive its statement.
-        await client.query('BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY');
         // SET LOCAL, so the cap dies with its transaction instead of riding the pooled connection into unrelated queries.
-        await client.query(`SET LOCAL statement_timeout = ${timeoutMs}`);
+        // One simple-protocol round trip for both: no bind parameters, and timeoutMs is a validated, rounded integer.
+        await client.query(
+          `BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; SET LOCAL statement_timeout = ${timeoutMs}`,
+        );
         const result = await fn(client);
         await client.query('COMMIT');
         return result;
@@ -1155,20 +1191,18 @@ export class SystemDatabase {
   }
 
   /**
-   * The version name a dequeue treats as latest: this application's own plus unclaimed
-   * ones, so a named peer's deploy does not demote this one.
+   * The rows a dequeue running `$versionParam` may take: its own version's, plus version-less ones
+   * when it runs the latest version. Latest is this application's own plus unclaimed versions, so a
+   * named peer's deploy does not demote this one; with none registered, every dequeuer counts as latest.
+   * Evaluated inside the claiming statement (an uncorrelated InitPlan, run once), which spares the
+   * claim a separate round trip to read the latest version. Appends its scope parameter to `params`.
    */
-  async #latestApplicationVersionName(client: PoolClient | Pool): Promise<string | undefined> {
-    const params: unknown[] = [];
-    const scope = this.#appNameFilter('application_name', this.appName, params);
-    const { rows } = await client.query<{ version_name: string }>(
-      `SELECT version_name
-         FROM "${this.schemaName}".application_versions
-        WHERE ${scope}
-        ORDER BY version_timestamp DESC LIMIT 1`,
-      params,
-    );
-    return rows[0]?.version_name;
+  #dequeueVersionClause(column: string, versionParam: number, params: unknown[]): string {
+    const scope = this.#appNameFilter('av.application_name', this.appName, params);
+    const version = `$${versionParam}`;
+    return `(${column} = ${version} OR (${column} IS NULL AND COALESCE((
+      SELECT av.version_name FROM "${this.schemaName}".application_versions av
+       WHERE ${scope} ORDER BY av.version_timestamp DESC LIMIT 1), ${version}) = ${version}))`;
   }
 
   /**
@@ -1276,7 +1310,10 @@ export class SystemDatabase {
     serialization: SysDBSerializationFormat | null;
   }> {
     if (client !== undefined) {
-      return await this.#initWorkflowStatusInternal(client, initStatus, ownerXid);
+      const result = await this.#initWorkflowStatusInternal(client, initStatus, ownerXid);
+      // The caller owns the commit, so the wake rides the transaction: delivered on commit, dropped on rollback.
+      await this.#notifyQueueWorkInTransaction(client, queueWorkFor(initStatus));
+      return result;
     }
     return await this.initWorkflowStatusStandalone(initStatus, ownerXid);
   }
@@ -1304,6 +1341,7 @@ export class SystemDatabase {
         if (shouldCommit) {
           await client.query('COMMIT');
           await debugTriggerPoint(DEBUG_TRIGGER_INITWF_COMMIT);
+          await this.#announceQueueWork(queueWorkFor(initStatus), client);
         } else {
           await client.query('ROLLBACK');
         }
@@ -1561,6 +1599,8 @@ export class SystemDatabase {
     } finally {
       client.release();
     }
+    const queues = new Set(statuses.filter((s) => inserted.has(s.workflowUUID)).map((s) => s.queueName));
+    await this.#announceQueueWork([...queues].filter((q): q is string => q !== undefined).map((queue) => ({ queue })));
     return inserted;
   }
 
@@ -1658,7 +1698,7 @@ export class SystemDatabase {
     const params: unknown[] = [StatusString.ENQUEUED, recoveryQueueName, StatusString.PENDING, executorID, appVersion];
     // executor_id defaults to "local", so it collides across applications.
     const scope = this.#appNameFilter('application_name', this.appName, params);
-    const result = await this.pool.query<{ workflow_uuid: string }>(
+    const result = await this.pool.query<{ workflow_uuid: string; queue_name: string }>(
       `UPDATE "${this.schemaName}".workflow_status
        SET started_at_epoch_ms = NULL,
            status = $1,
@@ -1668,9 +1708,10 @@ export class SystemDatabase {
          AND executor_id = $4
          AND application_version = $5
          AND ${scope}
-       RETURNING workflow_uuid`,
+       RETURNING workflow_uuid, queue_name`,
       params,
     );
+    await this.#announceQueueWork([...new Set(result.rows.map((row) => row.queue_name))].map((queue) => ({ queue })));
     return result.rows.map((row) => row.workflow_uuid);
   }
 
@@ -1973,7 +2014,7 @@ export class SystemDatabase {
       if (!(this.#isCockroach ??= await isCockroachDB(client))) {
         await client.query('SELECT pg_advisory_xact_lock_shared($1)', [historyMutationLockKey(this.schemaName)]);
       }
-      await client.query(
+      const { rows } = await client.query<{ queue_name: string }>(
         `UPDATE "${this.schemaName}".workflow_status
        SET status = $1, queue_name = COALESCE($2, queue_name, $6), recovery_attempts = 0,
            workflow_deadline_epoch_ms = NULL, deduplication_id = NULL,
@@ -1981,7 +2022,8 @@ export class SystemDatabase {
            updated_at = (EXTRACT(EPOCH FROM now()) * 1000)::bigint,
            completed_at = NULL
        WHERE workflow_uuid = ANY($3)
-         AND status NOT IN ($4, $5)`,
+         AND status NOT IN ($4, $5)
+       RETURNING queue_name`,
         [
           StatusString.ENQUEUED,
           queueName ?? null,
@@ -1992,6 +2034,8 @@ export class SystemDatabase {
         ],
       );
       await client.query('COMMIT');
+      const queues = new Set(rows.map((row) => row.queue_name));
+      await this.#announceQueueWork([...queues].map((queue) => ({ queue })), client);
     } catch (e) {
       await client.query('ROLLBACK');
       throw e;
@@ -2011,13 +2055,15 @@ export class SystemDatabase {
   }
 
   async setWorkflowDelay(workflowID: string, delayUntilEpochMS: number): Promise<void> {
-    await this.pool.query(
+    const { rowCount } = await this.pool.query(
       `UPDATE "${this.schemaName}".workflow_status
        SET delay_until_epoch_ms = $1, updated_at = (EXTRACT(EPOCH FROM now()) * 1000)::bigint
        WHERE workflow_uuid = $2
          AND status = $3`,
       [delayUntilEpochMS, workflowID, StatusString.DELAYED],
     );
+    // A shortened delay may precede every runner's next scheduled transition.
+    if (rowCount) await this.#announceQueueWork([{ delayUntilEpochMs: delayUntilEpochMS }]);
   }
 
   /**
@@ -2498,6 +2544,7 @@ export class SystemDatabase {
       }
 
       await client.query('COMMIT');
+      await this.#announceQueueWork([{ queue: queueName }], client);
       return forkedWorkflowIDs;
     } catch (error) {
       await client.query('ROLLBACK');
@@ -3685,20 +3732,33 @@ export class SystemDatabase {
 
   // ==================== Queues ====================
 
-  async transitionDelayedWorkflows(): Promise<void> {
+  async transitionDelayedWorkflows(): Promise<DelayedTransitionResult> {
     // Transition workflows from DELAYED to ENQUEUED when their delay has expired.
     // For debounced workflows, clear the deduplication ID in the same atomic update: it is a
     // debounce key held only while DELAYED, so a later same-key debounce starts a fresh workflow.
     const params: unknown[] = [StatusString.ENQUEUED, Date.now(), StatusString.DELAYED];
     // Only what this application would dequeue: a peer's debounce key is not ours to clear.
     const scope = this.#appNameFilter('application_name', this.appName, params);
-    await this.pool.query(
-      `UPDATE "${this.schemaName}".workflow_status
-       SET status = $1, updated_at = (EXTRACT(EPOCH FROM now()) * 1000)::bigint,
-           deduplication_id = CASE WHEN is_debounced THEN NULL ELSE deduplication_id END
-       WHERE status = $3 AND delay_until_epoch_ms <= $2 AND ${scope}`,
+    // One statement also reports the earliest deadline still pending, so the caller can sleep until it.
+    // The outer SELECT reads the pre-update snapshot, so `> $2` leaves out the rows moved here; the
+    // literal status lets the planner match idx_workflow_status_delayed and read only its first entry.
+    const { rows } = await this.pool.query<{ queues: string[] | null; next_delay: string | null }>(
+      `WITH moved AS (
+         UPDATE "${this.schemaName}".workflow_status
+         SET status = $1, updated_at = (EXTRACT(EPOCH FROM now()) * 1000)::bigint,
+             deduplication_id = CASE WHEN is_debounced THEN NULL ELSE deduplication_id END
+         WHERE status = $3 AND delay_until_epoch_ms <= $2 AND ${scope}
+         RETURNING queue_name
+       )
+       SELECT
+         (SELECT array_agg(DISTINCT queue_name) FROM moved WHERE queue_name IS NOT NULL) AS queues,
+         (SELECT MIN(delay_until_epoch_ms) FROM "${this.schemaName}".workflow_status
+           WHERE status = '${StatusString.DELAYED}' AND delay_until_epoch_ms > $2 AND ${scope}) AS next_delay`,
       params,
     );
+    const row = rows[0];
+    await this.#announceQueueWork((row?.queues ?? []).map((queue) => ({ queue })));
+    return { nextDelayUntilEpochMs: row?.next_delay != null ? Number(row.next_delay) : null };
   }
 
   @dbRetry()
@@ -3861,20 +3921,15 @@ export class SystemDatabase {
         return claimedIDs;
       }
 
-      // Retrieve the first max_tasks workflows in the queue.
-      const latestVersion = await this.#latestApplicationVersionName(client);
-      const isLatestVersion = latestVersion === undefined || latestVersion === appVersion;
-      const versionClause = isLatestVersion
-        ? '(application_version = $3 OR application_version IS NULL)'
-        : 'application_version = $3';
-
       // A limit shared across processes needs a consistent view of the table: NOWAIT makes an
       // overlapping dequeuer abort rather than claim the next rows and spend the same budget twice.
       const lockMode = hasSharedBudget ? 'FOR UPDATE NOWAIT' : 'FOR UPDATE SKIP LOCKED';
       const limitClause = maxTasks !== Infinity ? `LIMIT ${maxTasks}` : '';
 
+      // Retrieve the first max_tasks workflows in the queue.
       const selectParams: unknown[] = [StatusString.ENQUEUED, queue.name, appVersion, ...partitionParams];
       const selectScope = this.#appNameFilter('application_name', this.appName, selectParams);
+      const versionClause = this.#dequeueVersionClause('application_version', 3, selectParams);
       const selectQuery = `
         SELECT workflow_uuid
         FROM "${this.schemaName}".workflow_status
@@ -3973,13 +4028,6 @@ export class SystemDatabase {
       await client.query('BEGIN');
       await this.guardQueueClaim(client, queue);
 
-      const latestVersion = await this.#latestApplicationVersionName(client);
-      const isLatestVersion = latestVersion === undefined || latestVersion === appVersion;
-      const versionClause = (n: number) =>
-        isLatestVersion
-          ? `(application_version = $${n} OR application_version IS NULL)`
-          : `application_version = $${n}`;
-
       // This worker's own budget bounds the sweep alongside the cap.
       const sweepLimit = Math.min(this.partitionedDequeueSweepCap, maxTasks);
       // When the worker's budget is the binding constraint, probe partitions in random order to prevent starvation.
@@ -3992,6 +4040,7 @@ export class SystemDatabase {
         sweepLimit,
       ];
       const candidateScope = this.#appNameFilter('application_name', this.appName, candidateParams);
+      const candidateVersion = this.#dequeueVersionClause('application_version', 3, candidateParams);
 
       // Walk distinct partition keys with a recursive-CTE loose index scan (one seek per key, mirroring getQueuePartitions) so sweep cost scales with partition count, not backlog depth.
       const candidateResult = await client.query<{ workflow_uuid: string }>(
@@ -4028,7 +4077,7 @@ export class SystemDatabase {
            FROM "${this.schemaName}".workflow_status
            WHERE queue_name = $1 AND status = $2
              AND queue_partition_key = chosen.pk
-             AND ${versionClause(3)}
+             AND ${candidateVersion}
              AND ${candidateScope}
            -- workflow_uuid totalizes the head order (same head for every worker under created_at ties) and the index's trailing workflow_uuid keeps this a pure top-1 probe.
            ORDER BY priority ASC, created_at ASC, workflow_uuid ASC
@@ -4046,21 +4095,20 @@ export class SystemDatabase {
       await debugTriggerPoint(DEBUG_TRIGGER_PARTITIONED_DEQUEUE_AFTER_CANDIDATES);
 
       // Re-check queue/partition/version alongside status so a row resumeWorkflows moved to another queue mid-sweep is dropped, not hijacked.
-      const claimGuard = (ids: number, status: number, name: number, version: number, scope: string) =>
+      const claimGuard = (ids: number, status: number, name: number, version: number, params: unknown[]) =>
         `workflow_uuid = ANY($${ids}::text[])
            AND status = $${status}
            AND queue_name = $${name}
            AND queue_partition_key IS NOT NULL
-           AND ${versionClause(version)}
-           AND ${scope}`;
+           AND ${this.#dequeueVersionClause('application_version', version, params)}
+           AND ${this.#appNameFilter('application_name', this.appName, params)}`;
 
       const lockedParams: unknown[] = [candidateIDs, StatusString.ENQUEUED, queue.name, appVersion];
-      const lockedScope = this.#appNameFilter('application_name', this.appName, lockedParams);
       // Lock the fixed candidate set — never a LIMIT query, whose SKIP LOCKED could slide past a locked head and admit out of order.
       const lockedResult = await client.query<{ workflow_uuid: string }>(
         `SELECT workflow_uuid
          FROM "${this.schemaName}".workflow_status
-         WHERE ${claimGuard(1, 2, 3, 4, lockedScope)}
+         WHERE ${claimGuard(1, 2, 3, 4, lockedParams)}
          FOR UPDATE SKIP LOCKED`,
         lockedParams,
       );
@@ -4082,7 +4130,6 @@ export class SystemDatabase {
         // Claim the row, as the unpartitioned dequeue does.
         this.appName ?? null,
       ];
-      const flipScope = this.#appNameFilter('application_name', this.appName, flipParams);
       // Start the workflows by marking them PENDING; RETURNING reports exactly the rows this statement flipped.
       const flippedResult = await client.query<{ workflow_uuid: string }>(
         `UPDATE "${this.schemaName}".workflow_status
@@ -4099,7 +4146,7 @@ export class SystemDatabase {
                THEN (EXTRACT(epoch FROM now()) * 1000)::bigint + workflow_timeout_ms
                ELSE workflow_deadline_epoch_ms
              END
-         WHERE ${claimGuard(3, 4, 5, 6, flipScope)}
+         WHERE ${claimGuard(3, 4, 5, 6, flipParams)}
          RETURNING workflow_uuid`,
         flipParams,
       );
@@ -5212,6 +5259,8 @@ export class SystemDatabase {
         'Application version',
       );
       await client.query('COMMIT');
+      // A new latest version changes which version-less rows every dequeuer may take, in any queue.
+      await this.#announceQueueWork([{}], client);
     } catch (e) {
       await client.query('ROLLBACK');
       throw e;
@@ -5253,6 +5302,8 @@ export class SystemDatabase {
         params,
       );
       await client.query('COMMIT');
+      // Promotion changes which version-less rows every dequeuer may take, in any queue.
+      await this.#announceQueueWork([{}], client);
     } catch (e) {
       await client.query('ROLLBACK');
       throw e;
@@ -5303,6 +5354,67 @@ export class SystemDatabase {
 
   readonly queueControlListeners = new Set<(name?: string) => void>();
   readonly queueBudgetListeners = new Set<(name: string) => void>();
+  /** Committed queue work, from this handle or (over DBOS_QUEUE_WAKE_CHANNEL) any other; see {@link QueueWork}. */
+  readonly queueWakeListeners = new Set<(work?: QueueWork) => void>();
+
+  /**
+   * Whether wakes from other processes reach this handle: it listens, the listener is connected, and its
+   * NOTIFY self-test passed. Only then may a queue runner stretch its idle polling past the base interval.
+   */
+  get queueWakeNotificationsLive(): boolean {
+    return this.shouldUseDBNotifications && this.notificationsClient !== null && this.#listenVerified;
+  }
+
+  #queueWakePayloads(work: QueueWork[]): string[] {
+    const payloads = new Set<string>();
+    for (const item of work) {
+      let payload = JSON.stringify({ schema: this.schemaName, ...item });
+      // Past pg_notify's 8000-byte limit, a wake naming nothing still reaches every runner.
+      if (Buffer.byteLength(payload) > 7000) payload = JSON.stringify({ schema: this.schemaName });
+      payloads.add(payload);
+    }
+    return [...payloads];
+  }
+
+  async #cockroachVia(client: ClientBase): Promise<boolean> {
+    return (this.#isCockroach ??= await isCockroachDB(client));
+  }
+
+  /**
+   * Announce queue work this handle has just committed: to local runners at once, and to other processes
+   * over DBOS_QUEUE_WAKE_CHANNEL. Never throws, since the work is already durable and runners still poll
+   * for it. `conn`, if given, must have no open transaction; reusing it spares a client a second checkout.
+   */
+  async #announceQueueWork(work: QueueWork[], conn?: ClientBase): Promise<void> {
+    if (work.length === 0) return;
+    for (const listener of this.queueWakeListeners) for (const item of work) listener(item);
+    if (!this.queueWakeNotificationsEnabled) return;
+    const payloads = this.#queueWakePayloads(work);
+    if (this.#notifierActive) {
+      // Coalesced off the write path, like stream and event wakes.
+      for (const payload of payloads) this.#signalNotification(DBOS_QUEUE_WAKE_CHANNEL, payload);
+      return;
+    }
+    // A client runs no notifier: send directly.
+    try {
+      if (conn ? await this.#cockroachVia(conn) : await this.#cockroach()) return;
+      await (conn ?? this.pool).query('SELECT pg_notify($1, p) FROM unnest($2::text[]) AS p', [
+        DBOS_QUEUE_WAKE_CHANNEL,
+        payloads,
+      ]);
+    } catch (e) {
+      this.logger.warn(`Error announcing queue work: ${String(e)}`);
+    }
+  }
+
+  /** Announce queue work inside the caller's transaction: Postgres delivers it on commit and drops it on rollback. */
+  async #notifyQueueWorkInTransaction(client: ClientBase, work: QueueWork[]): Promise<void> {
+    if (work.length === 0 || !this.queueWakeNotificationsEnabled || (await this.#cockroachVia(client))) return;
+    await client.query('SELECT pg_notify($1, p) FROM unnest($2::text[]) AS p', [
+      DBOS_QUEUE_WAKE_CHANNEL,
+      this.#queueWakePayloads(work),
+    ]);
+  }
 
   private validateControlRow(name: string, row?: queues): asserts row is queues {
     if (name.startsWith('_dbos_')) throw new QueueControlError('INTERNAL_QUEUE', name);
@@ -5319,6 +5431,22 @@ export class SystemDatabase {
     );
     this.validateControlRow(name, rows[0]);
     return { name, queueId: rows[0].queue_id, paused: rows[0].paused };
+  }
+
+  /** Состояние нескольких очередей одним запросом; проверки те же, что у getQueueControlState. */
+  async getQueueControlStates(names: readonly string[]): Promise<QueueControlState[]> {
+    const unique = [...new Set(names)];
+    if (unique.length === 0) return [];
+    const { rows } = await this.pool.query<queues>(
+      `SELECT ${QUEUE_COLUMNS} FROM "${this.schemaName}".queues WHERE name = ANY($1::text[])`,
+      [unique],
+    );
+    const byName = new Map(rows.map((row) => [row.name, row]));
+    return unique.map((name) => {
+      const row = byName.get(name);
+      this.validateControlRow(name, row);
+      return { name, queueId: row.queue_id, paused: row.paused };
+    });
   }
 
   async setQueuePaused(name: string, paused: boolean): Promise<QueueControlState> {
@@ -5702,6 +5830,8 @@ export class SystemDatabase {
       versions = await move('application_versions');
       inFlight = await move('workflow_status', [StatusString.PENDING, StatusString.ENQUEUED, StatusString.DELAYED]);
       await client.query('COMMIT');
+      // Queued work changed hands: the new owner's runners may have backed off.
+      await this.#announceQueueWork([{}], client);
     } catch (e) {
       await client.query('ROLLBACK');
       throw e;
@@ -5955,13 +6085,26 @@ export class SystemDatabase {
     } = {},
   ): Promise<void> {
     try {
+      // Winning the checkpoint (our completed_at comes back) proves this executor is advancing the workflow,
+      // so the same statement claims the executor_id marker, skipping the write when it is already ours.
+      // Another executor can take the marker at any time (recovery, a forced takeover), so this cannot be
+      // skipped from memory; folding it in only saves the round trip. A data-modifying CTE always runs, and
+      // its uncorrelated EXISTS gates the update to a won checkpoint, exactly as the follow-up statement did.
       const out = await client.query<operation_outputs>(
-        `INSERT INTO "${this.schemaName}".operation_outputs
-         (workflow_uuid, function_id, output, error, function_name, child_workflow_id, started_at_epoch_ms, completed_at_epoch_ms, serialization, application_name, retention_timestamp)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, (EXTRACT(EPOCH FROM now()) * 1000)::bigint)
-         ON CONFLICT (workflow_uuid, function_id) DO UPDATE
-         SET completed_at_epoch_ms = operation_outputs.completed_at_epoch_ms
-         RETURNING completed_at_epoch_ms;`,
+        `WITH recorded AS (
+           INSERT INTO "${this.schemaName}".operation_outputs
+           (workflow_uuid, function_id, output, error, function_name, child_workflow_id, started_at_epoch_ms, completed_at_epoch_ms, serialization, application_name, retention_timestamp)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, (EXTRACT(EPOCH FROM now()) * 1000)::bigint)
+           ON CONFLICT (workflow_uuid, function_id) DO UPDATE
+           SET completed_at_epoch_ms = operation_outputs.completed_at_epoch_ms
+           RETURNING completed_at_epoch_ms
+         ), claimed AS (
+           UPDATE "${this.schemaName}".workflow_status
+              SET executor_id = $11
+            WHERE workflow_uuid = $1 AND executor_id IS DISTINCT FROM $11
+              AND EXISTS (SELECT 1 FROM recorded WHERE recorded.completed_at_epoch_ms = $8)
+         )
+         SELECT completed_at_epoch_ms FROM recorded`,
         [
           workflowID,
           functionID,
@@ -5974,6 +6117,7 @@ export class SystemDatabase {
           options.serialization ?? null,
           // Mirrors the parent: only the running application records its steps.
           this.appName ?? null,
+          globalParams.executorID,
         ],
       );
       if (
@@ -5985,16 +6129,6 @@ export class SystemDatabase {
           `Step output for ${workflowID}(${functionID}):${functionName} already recorded`,
         );
         throw new DBOSWorkflowConflictError(workflowID);
-      }
-      if (Number(out?.rows?.[0]?.completed_at_epoch_ms) === endTimeEpochMs) {
-        // Winning the checkpoint proves this executor is advancing the workflow:
-        // claim the executor_id marker (skips the write when already ours).
-        await client.query(
-          `UPDATE "${this.schemaName}".workflow_status
-             SET executor_id = $1
-           WHERE workflow_uuid = $2 AND executor_id IS DISTINCT FROM $1`,
-          [globalParams.executorID, workflowID],
-        );
       }
     } catch (error) {
       const err: DatabaseError = error as DatabaseError;
@@ -6190,6 +6324,7 @@ export class SystemDatabase {
         await client.query(`LISTEN ${DBOS_WORKFLOW_EVENTS_CHANNEL};`);
         await client.query(`LISTEN ${DBOS_STREAMS_CHANNEL};`);
         await client.query(`LISTEN dbos_queue_control_channel;`);
+        await client.query(`LISTEN ${DBOS_QUEUE_WAKE_CHANNEL};`);
 
         // The self-test sends through the same pool as workflow writes.
         if (this.#abandonIfStopped(client)) return;
@@ -6236,6 +6371,20 @@ export class SystemDatabase {
             } catch {
               /* Invalid hints never change persisted state. */
             }
+          } else if (msg.channel === DBOS_QUEUE_WAKE_CHANNEL && msg.payload) {
+            try {
+              const { schema, queue, delayUntilEpochMs } = JSON.parse(msg.payload) as QueueWork & { schema?: string };
+              if (schema === this.schemaName) {
+                const work: QueueWork = {};
+                if (typeof queue === 'string') work.queue = queue;
+                if (typeof delayUntilEpochMs === 'number') work.delayUntilEpochMs = delayUntilEpochMs;
+                // A wake naming nothing (an oversized payload) still wakes everything.
+                const named = work.queue !== undefined || work.delayUntilEpochMs !== undefined;
+                for (const listener of this.queueWakeListeners) listener(named ? work : undefined);
+              }
+            } catch {
+              /* A malformed wake only costs latency: runners still poll. */
+            }
           } else if (msg.channel === DBOS_NOTIFICATIONS_CHANNEL && msg.payload) {
             this.notificationsMap.callCallbacks(msg.payload);
           } else if (msg.channel === DBOS_WORKFLOW_EVENTS_CHANNEL && msg.payload) {
@@ -6250,12 +6399,16 @@ export class SystemDatabase {
         client.on('error', (err: Error) => {
           this.logger.warn(`Error in notifications client: ${err}`);
           this.#retireNotificationsClient(client);
+          // Resume base polling while reconnecting, even if the next LISTEN attempt fails.
+          for (const listener of this.queueWakeListeners) listener();
           reconnect();
         });
         this.#notificationsSetupClient = null;
         this.notificationsClient = client;
+        this.#listenVerified = selfTestReceived;
         // Signals sent while no connection was listening are gone: have queue runners re-read everything.
         for (const listener of this.queueControlListeners) listener();
+        for (const listener of this.queueWakeListeners) listener();
       } catch (error) {
         if (acquired) {
           this.#retireNotificationsClient(acquired);

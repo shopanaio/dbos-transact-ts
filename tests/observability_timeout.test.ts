@@ -54,6 +54,8 @@ describe('observability-query-timeout', () => {
   }
 
   const timeoutStatements = (statements: string[]) => statements.filter((s) => s.includes('statement_timeout'));
+  /** The cap opens its transaction and sets the timeout in one simple-protocol round trip. */
+  const CAPPED_BEGIN = 'BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; SET LOCAL statement_timeout = 30000';
 
   /** The capped transaction, reached the way the repo's other tests reach soft-private internals. */
   type Capped = { observabilityQuery<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> };
@@ -71,7 +73,7 @@ describe('observability-query-timeout', () => {
     const statements = captureStatements(sysdb);
     try {
       await sysdb.listWorkflows({});
-      expect(timeoutStatements(statements)).toEqual(['SET LOCAL statement_timeout = 30000']);
+      expect(timeoutStatements(statements)).toEqual([CAPPED_BEGIN]);
     } finally {
       await sysdb.destroy();
     }
@@ -100,7 +102,7 @@ describe('observability-query-timeout', () => {
       for (const [name, call] of cases) {
         statements.length = 0;
         await call();
-        expect([name, timeoutStatements(statements)]).toEqual([name, ['SET LOCAL statement_timeout = 30000']]);
+        expect([name, timeoutStatements(statements)]).toEqual([name, [CAPPED_BEGIN]]);
       }
     } finally {
       await sysdb.destroy();

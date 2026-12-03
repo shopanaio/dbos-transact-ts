@@ -1,5 +1,11 @@
 import { DBOSExecutor } from '../src/dbos-executor';
-import { QueueReadinessRequest, QueueRecord, QueueUnavailableError } from '../src/system_database';
+import {
+  DelayedTransitionResult,
+  QueueReadinessRequest,
+  QueueRecord,
+  QueueUnavailableError,
+  QueueWork,
+} from '../src/system_database';
 import { WorkflowQueue, wfQueueRunner, registerInternalQueue } from '../src/wfqueue';
 
 function deferred<T>() {
@@ -32,8 +38,12 @@ describe('batch queue scheduler', () => {
       appName: 'app',
       queueControlListeners: new Set<(name?: string) => void>(),
       queueBudgetListeners: new Set<(name: string) => void>(),
+      queueWakeListeners: new Set<(work?: QueueWork) => void>(),
+      queueWakeNotificationsLive: false,
       listQueues,
-      transitionDelayedWorkflows: jest.fn(async () => undefined),
+      transitionDelayedWorkflows: jest.fn(
+        async (): Promise<DelayedTransitionResult> => ({ nextDelayUntilEpochMs: null }),
+      ),
       findQueuesWithEnqueuedWorkflows: jest.fn(
         async (_requests: QueueReadinessRequest[], _version: string): Promise<QueueReadinessRequest[]> => [],
       ),
@@ -50,6 +60,9 @@ describe('batch queue scheduler', () => {
   };
   const budgetHint = () => {
     for (const cb of db.queueBudgetListeners) cb('a');
+  };
+  const wake = (work?: QueueWork) => {
+    for (const cb of db.queueWakeListeners) cb(work);
   };
   const ready = () => db.findQueuesWithEnqueuedWorkflows.mockImplementation(async (requests) => requests);
   async function start(lanes = 2, batch = 1000, listen: string[] | null = null) {
@@ -272,6 +285,7 @@ describe('batch queue scheduler', () => {
       expect(db.findAndMarkStartableWorkflows).toHaveBeenCalledTimes(1);
       expect(db.queueControlListeners.size).toBe(0);
       expect(db.queueBudgetListeners.size).toBe(0);
+      expect(db.queueWakeListeners.size).toBe(0);
     },
   );
 
@@ -564,4 +578,139 @@ describe('batch queue scheduler', () => {
       expect(db.findQueuesWithEnqueuedWorkflows.mock.calls[0][0][0].queueId).toBe('replacement');
     },
   );
+
+  test('without live wakes, empty queues keep their base interval', async () => {
+    await start();
+    await advance(1000);
+    expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(10);
+  });
+
+  test('a lost LISTEN connection restores base queue polling and delayed sweeps', async () => {
+    db.queueWakeNotificationsLive = true;
+    await start();
+    await advance(1000);
+    expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(3);
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(1);
+
+    db.queueWakeNotificationsLive = false;
+    wake();
+    await advance();
+    expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(4);
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(2);
+
+    await advance(1000);
+    expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(14);
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(3);
+  });
+
+  test('with live wakes, empty probes back off exponentially up to the idle ceiling', async () => {
+    db.queueWakeNotificationsLive = true;
+    await start();
+    // Probes at 100, 300, 700, 1500, ... as the idle interval doubles from the 100ms base.
+    const doublings = [100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600];
+    for (const [i, delay] of doublings.entries()) {
+      const calls = i + 1;
+      await advance(delay - 1);
+      expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(calls - 1);
+      await advance(1);
+      expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(calls);
+    }
+    // The next doubling would exceed the ceiling, which also bounds every later probe.
+    for (const calls of [10, 11]) {
+      await advance(29999);
+      expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(calls - 1);
+      await advance(1);
+      expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(calls);
+    }
+    expect(db.findAndMarkStartableWorkflows).not.toHaveBeenCalled();
+  });
+
+  test('a wake resets backoff and probes at once, but never sooner than the base interval', async () => {
+    db.queueWakeNotificationsLive = true;
+    await start();
+    await advance(700);
+    expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(3);
+    // Backed off until 1500; work announced at 1000 is probed immediately.
+    await advance(300);
+    wake({ queue: 'a' });
+    await advance();
+    expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(4);
+    // A burst right after that probe waits out the base interval instead of probing per enqueue.
+    wake({ queue: 'a' });
+    wake({ queue: 'a' });
+    await advance(99);
+    expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(4);
+    await advance(1);
+    expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(5);
+    // A wake for a queue this runner does not poll changes nothing.
+    wake({ queue: 'unknown' });
+    await advance(150);
+    expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(5);
+  });
+
+  test('a wake during an in-flight probe keeps its empty answer from backing off', async () => {
+    db.queueWakeNotificationsLive = true;
+    const probe = gate<QueueReadinessRequest[]>([]);
+    db.findQueuesWithEnqueuedWorkflows.mockReturnValueOnce(probe.promise);
+    await start();
+    await advance(100);
+    wake({ queue: 'a' });
+    probe.resolve([]);
+    await advance(99);
+    expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(2);
+  });
+
+  test('a nonempty probe drops idle backoff before the claim', async () => {
+    db.queueWakeNotificationsLive = true;
+    await start();
+    await advance(700);
+    expect(db.findQueuesWithEnqueuedWorkflows).toHaveBeenCalledTimes(3);
+    ready();
+    await advance(800);
+    expect(db.findAndMarkStartableWorkflows).toHaveBeenCalledTimes(1);
+    // Back on the base interval after the claim.
+    await advance(100);
+    expect(db.findAndMarkStartableWorkflows).toHaveBeenCalledTimes(2);
+  });
+
+  test('with live wakes the delayed sweep sleeps until the next deadline, capped', async () => {
+    db.queueWakeNotificationsLive = true;
+    db.transitionDelayedWorkflows.mockResolvedValueOnce({ nextDelayUntilEpochMs: 5000 });
+    await start();
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(1);
+    await advance(4999);
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(2);
+    // Nothing pending: the ceiling still bounds pickup of a deadline whose wake was lost.
+    await advance(29999);
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(2);
+    await advance(1);
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(3);
+    // An announced earlier deadline moves the sweep forward.
+    wake({ delayUntilEpochMs: Date.now() + 1000 });
+    await advance(999);
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(3);
+    await advance(1);
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(4);
+    // A wake naming nothing (signals may have been lost) sweeps at once.
+    wake();
+    await advance();
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(5);
+  });
+
+  test("a deadline announced during a sweep is kept over the sweep's own answer", async () => {
+    db.queueWakeNotificationsLive = true;
+    const sweep = gate<DelayedTransitionResult>({ nextDelayUntilEpochMs: null });
+    db.transitionDelayedWorkflows.mockReturnValueOnce(sweep.promise);
+    await start();
+    wake({ delayUntilEpochMs: 2000 });
+    sweep.resolve({ nextDelayUntilEpochMs: null });
+    await advance(1999);
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(db.transitionDelayedWorkflows).toHaveBeenCalledTimes(2);
+  });
 });

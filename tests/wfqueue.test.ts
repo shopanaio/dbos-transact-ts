@@ -3032,6 +3032,7 @@ describe('bounded-lane dispatcher', () => {
       systemDatabase: {
         queueControlListeners: new Set(),
         queueBudgetListeners: new Set(),
+        queueWakeListeners: new Set(),
         findQueuesWithEnqueuedWorkflows: async (requests: { name: string }[]) => requests,
         // The dispatcher discovers this test's queues through the queues table.
         listQueues: () => Promise.resolve(laneRecords),
@@ -3040,6 +3041,7 @@ describe('bounded-lane dispatcher', () => {
         countRunningWorkflowsForQueue: () => 0,
         transitionDelayedWorkflows: async () => {
           await hooks.onTransition?.();
+          return { nextDelayUntilEpochMs: null };
         },
         findAndMarkStartableWorkflows: async (queue: WorkflowQueue) => {
           // An earlier DBOS.launch() registered the internal queue globally; skip it to keep counters clean.

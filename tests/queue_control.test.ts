@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Client, Notification } from 'pg';
 import { DBOS, DBOSClient, QueueControlError } from '../src';
 import { DBOSConfig, DBOSExecutor } from '../src/dbos-executor';
-import { SystemDatabase, QueueUnavailableError, QueueReadinessRequest } from '../src/system_database';
+import { SystemDatabase, QueueUnavailableError, QueueReadinessRequest, QueueWork } from '../src/system_database';
 import { WorkflowQueue, QueueParameters } from '../src/wfqueue';
 import { DBOSJSON } from '../src/serialization';
 import { globalParams, INTERNAL_QUEUE_NAME } from '../src/utils';
@@ -583,6 +583,107 @@ describe('persisted queue control and readiness', () => {
       expect(hint).toHaveBeenCalledTimes(1);
     } finally {
       db.queueBudgetListeners.delete(hint);
+    }
+  });
+
+  const claimModes = ['latest', 'old', 'unregistered', 'nameless'].flatMap((mode) => [
+    [mode, 'ordinary'],
+    [mode, 'partition'],
+  ]);
+  test.each(claimModes)(
+    'SC-qp06: %s version semantics hold inside the %s claim statement',
+    async (mode, kind) => {
+      const q = await queue(kind === 'partition' ? { partitionConcurrency: 1 } : {});
+      const partition = kind === 'partition' ? 'p' : undefined;
+      // Only a NULL-version row: whether it is claimable depends on which version is latest.
+      const unversioned = await insert(q.name, { version: null, app: null, partition });
+      if (mode === 'old') {
+        await db.createApplicationVersion('newer');
+        await db.updateApplicationVersionTimestamp('newer', Date.now() + 10000);
+      }
+      if (mode === 'unregistered') await db.pool.query('DELETE FROM dbos.application_versions');
+      const claimer =
+        mode === 'nameless' ? new SystemDatabase(config.systemDatabaseUrl!, db.logger, DBOSJSON, 10, db.pool) : db;
+      const claimed =
+        kind === 'partition'
+          ? await claimer.findAndMarkStartablePartitionedWorkflows(q, 'worker', version(), 10)
+          : await claimer.findAndMarkStartableWorkflows(q, 'worker', version());
+      expect(claimed).toEqual(mode === 'old' ? [] : [unversioned]);
+      expect((await row(unversioned)).status).toBe(mode === 'old' ? 'ENQUEUED' : 'PENDING');
+    },
+  );
+
+  test('committed client enqueues wake executors over LISTEN/NOTIFY', async () => {
+    const q = await queue();
+    const wakes: Array<QueueWork | undefined> = [];
+    const listener = (work?: QueueWork) => wakes.push(work);
+    db.queueWakeListeners.add(listener);
+    try {
+      expect(db.queueWakeNotificationsLive).toBe(true);
+      const c = await client(APP);
+      await c.enqueue({ workflowName: 'queueControlRoute', queueName: q.name });
+      await retryUntilSuccess(() => expect(wakes).toContainEqual({ queue: q.name }));
+      const before = Date.now();
+      await c.enqueue({ workflowName: 'queueControlRoute', queueName: q.name, delaySeconds: 3600 });
+      await retryUntilSuccess(() =>
+        expect(wakes.some((w) => (w?.delayUntilEpochMs ?? 0) >= before + 3600_000)).toBe(true),
+      );
+    } finally {
+      db.queueWakeListeners.delete(listener);
+    }
+  });
+
+  test('a rolled-back enqueue in a caller transaction sends no wake', async () => {
+    const q = await queue();
+    const committed = await queue();
+    const wakes: Array<QueueWork | undefined> = [];
+    const listener = (work?: QueueWork) => wakes.push(work);
+    db.queueWakeListeners.add(listener);
+    const pg = new Client({ connectionString: config.systemDatabaseUrl });
+    await pg.connect();
+    try {
+      const c = await client(APP);
+      await pg.query('BEGIN');
+      await c.enqueueInTransaction(pg, { workflowName: 'queueControlRoute', queueName: q.name });
+      await pg.query('ROLLBACK');
+      await pg.query('BEGIN');
+      await c.enqueueInTransaction(pg, { workflowName: 'queueControlRoute', queueName: committed.name });
+      await pg.query('COMMIT');
+      // Delivered in commit order, so once the committed wake is here the rolled-back one never will be.
+      await retryUntilSuccess(() => expect(wakes).toContainEqual({ queue: committed.name }));
+      expect(wakes).not.toContainEqual({ queue: q.name });
+    } finally {
+      db.queueWakeListeners.delete(listener);
+      await pg.end();
+    }
+  });
+
+  test('a delayed sweep reports the next deadline and wakes the queues it filled', async () => {
+    const q = await queue();
+    const wakes: Array<QueueWork | undefined> = [];
+    const listener = (work?: QueueWork) => wakes.push(work);
+    db.queueWakeListeners.add(listener);
+    try {
+      const due = await insert(q.name, { status: 'DELAYED' });
+      const later = await insert(q.name, { status: 'DELAYED' });
+      const deadline = Date.now() + 3600_000;
+      await db.pool.query('UPDATE dbos.workflow_status SET delay_until_epoch_ms = $2 WHERE workflow_uuid = $1', [
+        due,
+        Date.now() - 1000,
+      ]);
+      await db.pool.query('UPDATE dbos.workflow_status SET delay_until_epoch_ms = $2 WHERE workflow_uuid = $1', [
+        later,
+        deadline,
+      ]);
+      expect(await db.transitionDelayedWorkflows()).toEqual({ nextDelayUntilEpochMs: deadline });
+      expect((await row(due)).status).toBe('ENQUEUED');
+      expect((await row(later)).status).toBe('DELAYED');
+      // The executor's own runner may have swept `due` first; either sweep announces it.
+      await retryUntilSuccess(() => expect(wakes).toContainEqual({ queue: q.name }));
+      await db.pool.query('UPDATE dbos.workflow_status SET delay_until_epoch_ms = 0 WHERE workflow_uuid = $1', [later]);
+      expect(await db.transitionDelayedWorkflows()).toEqual({ nextDelayUntilEpochMs: null });
+    } finally {
+      db.queueWakeListeners.delete(listener);
     }
   });
 

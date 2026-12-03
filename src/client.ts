@@ -169,6 +169,8 @@ export class DBOSClient {
     );
     // Control writes notify executors even though this client has no listener.
     this.systemDatabase.queueControlNotificationsEnabled = true;
+    // So do enqueues: executors back off idle polling only because new work announces itself.
+    this.systemDatabase.queueWakeNotificationsEnabled = true;
   }
 
   /**
@@ -471,6 +473,7 @@ export class DBOSClient {
   async pauseQueue(name: string) { return this.systemDatabase.setQueuePaused(name, true); }
   async wakeQueue(name: string) { return this.systemDatabase.setQueuePaused(name, false); }
   async getQueueControlState(name: string) { return this.systemDatabase.getQueueControlState(name); }
+  async getQueueControlStates(names: readonly string[]) { return this.systemDatabase.getQueueControlStates(names); }
 
   /** Whether selected queues contain queued, running, or delayed work in the application scope. */
   async hasActiveQueueWork(queueNames: readonly string[], applicationName?: string | string[]): Promise<boolean> {

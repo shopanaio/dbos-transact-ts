@@ -4,7 +4,13 @@ import {
   DEBUG_TRIGGER_BETWEEN_PARTITION_DISPATCHES,
   debugTriggerPoint,
 } from './debugpoint';
-import { QueueUnavailableError, type QueueControlState, type QueueRecord, type SystemDatabase } from './system_database';
+import {
+  QueueUnavailableError,
+  type QueueControlState,
+  type QueueRecord,
+  type QueueWork,
+  type SystemDatabase,
+} from './system_database';
 import type { GlobalLogger } from './telemetry/logs';
 import { globalParams, RESERVED_QUEUE_NAME_PREFIX } from './utils';
 
@@ -587,6 +593,15 @@ interface QueueRuntimeState {
   waitingForWorkerBudget: boolean;
   nextBudgetCheckAt: number;
   token?: symbol;
+  /**
+   * Grows while readiness probes find the queue empty and wakes for new work are trustworthy; the
+   * next poll waits max(currentPollingMs, idlePollingMs). Any wake or nonempty probe resets it.
+   */
+  idlePollingMs: number;
+  /** When this queue's last readiness probe started; a wake never polls sooner than currentPollingMs after it. */
+  lastProbeAt: number;
+  /** Counts wakes, so a probe that raced one does not read its empty answer as idleness. */
+  wakes: number;
 }
 
 class WFQueueRunner {
@@ -601,6 +616,15 @@ class WFQueueRunner {
   private wakeScheduler?: () => void;
   private static readonly defaultMinPollingIntervalMs = 1000;
   private static readonly defaultMaxPollingIntervalMs = 120000;
+  /**
+   * Ceiling for idle backoff, which only applies while wakes are live. It bounds the latency of queue work
+   * whose wake never arrived: a lost notification, or a row written by a path that sends none (SQL enqueue).
+   */
+  private static readonly defaultMaxIdlePollingIntervalMs = 30000;
+  /** Interval between delayed-workflow sweeps when the runner cannot trust wakes. */
+  private static readonly baseDelayedTransitionIntervalMs = 1000;
+  /** Ceiling between delayed-workflow sweeps while wakes are live: bounds pickup of a deadline whose wake was lost. */
+  private static readonly maxDelayedTransitionIntervalMs = 30000;
   private readonly backoffFactor = 2;
   private readonly scalebackFactor = 0.9;
   private readonly jitterMin = 0.95;
@@ -622,6 +646,10 @@ class WFQueueRunner {
     this.pollerQueueNames.clear();
   }
 
+  private static minPollingMs(state: QueueRuntimeState): number {
+    return state.queue.minPollingIntervalMs ?? WFQueueRunner.defaultMinPollingIntervalMs;
+  }
+
   private ensureState(queue: WorkflowQueue, now: number): void {
     const existing = this.states.get(queue.name);
     if (existing && existing.queue.queueId === queue.queueId) {
@@ -635,6 +663,7 @@ class WFQueueRunner {
       if (queue.paused) existing.forcePollPending = false;
       if (waking) {
         existing.currentPollingMs = queue.minPollingIntervalMs ?? WFQueueRunner.defaultMinPollingIntervalMs;
+        existing.idlePollingMs = existing.currentPollingMs;
         existing.nextPollAt = now;
         existing.forcePollPending = true;
       }
@@ -645,6 +674,7 @@ class WFQueueRunner {
       queue, generation: ++this.generation, phase: 'idle', currentPollingMs: interval,
       nextPollAt: now + interval, forcePollPending: false,
       waitingForWorkerBudget: false, nextBudgetCheckAt: now,
+      idlePollingMs: interval, lastProbeAt: 0, wakes: 0,
     });
   }
 
@@ -685,6 +715,10 @@ class WFQueueRunner {
     let probeRetryAt = 0;
     let probeBackoff = 0;
     let transitionAt = 0;
+    // Deadlines announced while a sweep was in flight; the sweep's own answer may predate them.
+    let pendingTransitionAt = Infinity;
+    // Only while wakes from every process reach this one may empty queues and delayed sweeps wait longer than their base interval.
+    const wakesLive = () => db.queueWakeNotificationsLive === true;
     const slot = (deadline: number) => Math.ceil(deadline / coalesceMs) * coalesceMs;
     const jitter = (ms: number) => ms * (0.95 + Math.random() * 0.1);
     const hint = (name?: string) => {
@@ -699,8 +733,37 @@ class WFQueueRunner {
       if (state && !state.queue.paused) state.nextBudgetCheckAt = 0;
       this.wake();
     };
+    const wakeQueue = (state: QueueRuntimeState, now: number) => {
+      if (state.queue.paused) return;
+      state.wakes++;
+      state.idlePollingMs = WFQueueRunner.minPollingMs(state);
+      // Never sooner than the queue's (contention-aware) interval after its last probe, so a burst of
+      // enqueues costs no more probes than polling did; an idle queue is probed at once.
+      if (state.phase === 'idle') {
+        state.nextPollAt = Math.min(state.nextPollAt, Math.max(now, state.lastProbeAt + state.currentPollingMs));
+      }
+    };
+    const queueWake = (work?: QueueWork) => {
+      if (!this.isRunning) return;
+      const now = Date.now();
+      // Work naming neither a queue nor a deadline means everything may have changed.
+      const everything = work?.queue === undefined && work?.delayUntilEpochMs === undefined;
+      if (everything || work?.delayUntilEpochMs !== undefined) {
+        const at = work?.delayUntilEpochMs ?? now;
+        if (transition) pendingTransitionAt = Math.min(pendingTransitionAt, at);
+        else transitionAt = Math.min(transitionAt, at);
+      }
+      if (everything) {
+        for (const state of this.states.values()) wakeQueue(state, now);
+      } else if (work?.queue !== undefined) {
+        const state = this.states.get(work.queue);
+        if (state) wakeQueue(state, now);
+      }
+      this.wake();
+    };
     db.queueControlListeners.add(hint);
     db.queueBudgetListeners.add(budgetHint);
+    db.queueWakeListeners.add(queueWake);
     for (const q of this.internalQueues.values()) this.ensureState(q, Date.now());
 
     const current = (state: QueueRuntimeState, generation: number) =>
@@ -763,6 +826,7 @@ class WFQueueRunner {
                 state.generation = ++this.generation;
                 state.phase = 'idle';
                 state.currentPollingMs = state.queue.minPollingIntervalMs ?? WFQueueRunner.defaultMinPollingIntervalMs;
+                state.idlePollingMs = state.currentPollingMs;
                 state.nextPollAt = Date.now();
                 state.forcePollPending = true;
                 state.nextBudgetCheckAt = 0;
@@ -781,9 +845,28 @@ class WFQueueRunner {
         }
         if (!transition && now >= transitionAt) {
           transition = (async () => {
-            try { await db.transitionDelayedWorkflows(); }
-            catch (error) { exec.logger.warn(`Error transitioning delayed workflows: ${String(error)}`); }
-            finally { transitionAt = Date.now() + 1000; transition = undefined; this.wake(); }
+            let next: number | undefined;
+            try {
+              const result = await db.transitionDelayedWorkflows();
+              // With live wakes, a new deadline from any process arrives as a wake, so sleep until the earliest
+              // known one; the cap bounds a deadline whose wake was lost. Otherwise keep sweeping at the base rate.
+              if (wakesLive()) {
+                next = Math.min(
+                  Date.now() + WFQueueRunner.maxDelayedTransitionIntervalMs,
+                  result.nextDelayUntilEpochMs ?? Infinity,
+                );
+              }
+            } catch (error) {
+              exec.logger.warn(`Error transitioning delayed workflows: ${String(error)}`);
+            } finally {
+              transitionAt = Math.min(
+                next ?? Date.now() + WFQueueRunner.baseDelayedTransitionIntervalMs,
+                pendingTransitionAt,
+              );
+              pendingTransitionAt = Infinity;
+              transition = undefined;
+              this.wake();
+            }
           })();
         }
         for (const state of this.states.values()) {
@@ -830,7 +913,8 @@ class WFQueueRunner {
               state.token = token;
               state.phase = 'probing';
               state.forcePollPending = false;
-              return { state, generation: state.generation, token, request: {
+              state.lastProbeAt = now;
+              return { state, generation: state.generation, token, wakes: state.wakes, request: {
                 name: state.queue.name, queueId: state.queue.queueId, generation: state.generation,
                 internal: !state.queue.databaseBacked,
               }};
@@ -840,10 +924,17 @@ class WFQueueRunner {
                 const ready = new Set((await db.findQueuesWithEnqueuedWorkflows(snapshots.map(s => s.request), globalParams.appVersion)).map(r => r.name));
                 probeBackoff = 0;
                 probeRetryAt = 0;
-                for (const { state, generation } of snapshots) {
+                const live = wakesLive();
+                for (const { state, generation, wakes } of snapshots) {
                   if (!this.isRunning || !current(state, generation)) continue;
-                  if (ready.has(state.queue.name)) state.phase = 'ready';
-                  else this.adjustInterval(exec, state, false);
+                  if (ready.has(state.queue.name)) {
+                    state.phase = 'ready';
+                    state.idlePollingMs = WFQueueRunner.minPollingMs(state);
+                  } else {
+                    // A wake that landed during the probe may name rows the probe could not see yet.
+                    this.backOffIdle(state, live && state.wakes === wakes);
+                    this.adjustInterval(exec, state, false);
+                  }
                 }
               } catch (error) {
                 probeBackoff = Math.min(1000, probeBackoff ? probeBackoff * 2 : 100);
@@ -873,6 +964,7 @@ class WFQueueRunner {
       this.isRunning = false;
       db.queueControlListeners.delete(hint);
       db.queueBudgetListeners.delete(budgetHint);
+      db.queueWakeListeners.delete(queueWake);
       await Promise.allSettled([...claims, ...[probe, metadata, transition].filter((p): p is Promise<void> => p !== undefined)]);
       this.wakeScheduler = undefined;
       this.wakePending = false;
@@ -960,6 +1052,21 @@ class WFQueueRunner {
     return contentionDetected;
   }
 
+  /**
+   * After an empty probe, double the idle interval up to its ceiling when `grow`, or drop it back to the
+   * minimum. Growing is only safe while wakes are live: new work then announces itself, and the ceiling
+   * bounds the latency of work whose wake was lost.
+   */
+  private backOffIdle(state: QueueRuntimeState, grow: boolean): void {
+    const minPollingMs = WFQueueRunner.minPollingMs(state);
+    if (!grow) {
+      state.idlePollingMs = minPollingMs;
+      return;
+    }
+    const maxIdleMs = Math.max(minPollingMs, WFQueueRunner.defaultMaxIdlePollingIntervalMs);
+    state.idlePollingMs = Math.min(maxIdleMs, Math.max(minPollingMs, state.idlePollingMs * this.backoffFactor));
+  }
+
   /** After a poll, grow the interval on contention or shrink it toward the minimum, then schedule the next poll with jitter. */
   private adjustInterval(exec: DBOSExecutor, state: QueueRuntimeState, contentionDetected: boolean): void {
     const minPollingMs = state.queue.minPollingIntervalMs ?? WFQueueRunner.defaultMinPollingIntervalMs;
@@ -975,7 +1082,8 @@ class WFQueueRunner {
     // Clamp into the current [min, max] range in case config changed under us.
     state.currentPollingMs = Math.max(minPollingMs, Math.min(state.currentPollingMs, maxPollingMs));
     const jitter = this.jitterMin + Math.random() * (this.jitterMax - this.jitterMin);
-    state.nextPollAt = Date.now() + state.currentPollingMs * jitter;
+    // Idle backoff only ever lengthens the wait; it is at the minimum after any nonempty probe or wake.
+    state.nextPollAt = Date.now() + Math.max(state.currentPollingMs, state.idlePollingMs) * jitter;
   }
 }
 
