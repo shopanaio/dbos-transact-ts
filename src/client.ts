@@ -123,6 +123,7 @@ export class ClientHandle<R> implements WorkflowHandle<R> {
       undefined,
       undefined,
       pollingIntervalMs,
+      options?.failIfMissing,
     );
     if (res?.cancelled) {
       throw new DBOSAwaitedWorkflowCancelledError(this.workflowID);

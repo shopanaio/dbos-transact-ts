@@ -309,12 +309,14 @@ export class RetrievedHandle<R> implements InternalWFHandle<R> {
   async getResult(optionsOrFuncIdForGet?: PollingOptions | number): Promise<R> {
     const funcIdForGet = typeof optionsOrFuncIdForGet === 'number' ? optionsOrFuncIdForGet : undefined;
     const pollingIntervalMs = resolvePollingIntervalMs(optionsOrFuncIdForGet);
+    const failIfMissing = typeof optionsOrFuncIdForGet === 'object' ? optionsOrFuncIdForGet.failIfMissing : undefined;
     return (await getResultInternal<R>(
       this.workflowID,
       undefined,
       undefined,
       funcIdForGet,
       pollingIntervalMs,
+      failIfMissing,
     )) as Promise<R>;
   }
 }

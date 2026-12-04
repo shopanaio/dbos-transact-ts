@@ -216,6 +216,13 @@ export interface PollingOptions {
    * an already-running promise do not poll.
    */
   pollingIntervalMs?: number;
+  /**
+   * Fail with DBOSNonExistentWorkflowError instead of polling when the workflow row is missing.
+   * For callers that know the row was durably created (an accepted enqueue): with history
+   * retention a missing row means the finished workflow was already removed, and waiting would
+   * never end. Ignored by live in-process handles.
+   */
+  failIfMissing?: boolean;
 }
 
 /**
@@ -390,6 +397,7 @@ export async function getResultInternal<T>(
   timerFuncID?: number,
   assignedFuncID?: number,
   pollingIntervalMs?: number,
+  failIfMissing?: boolean,
 ): Promise<T | null> {
   return await runInternalStep(
     async () => {
@@ -399,6 +407,7 @@ export async function getResultInternal<T>(
         DBOS.workflowID,
         timerFuncID,
         pollingIntervalMs,
+        failIfMissing,
       );
       if (!rres) return null;
       if (rres?.cancelled) {
